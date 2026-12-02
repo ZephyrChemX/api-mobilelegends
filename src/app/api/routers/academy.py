@@ -29,8 +29,11 @@ from app.services.academy import (
     RECOMMENDED_FORM,
     fetch_academy_post,
     fetch_ratings,
+    get_equipment_names,
+    get_talent_index,
 )
 from app.services.heroes import hero_stats_filters, require_hero_id, role_lane_filters
+from app.services.op_score import rank_builds, score_hero
 from app.services.source import build_query, eq, sort_by, where
 from app.utils.client_ip import bind_client_ip
 from app.utils.filters import LANE_IDS, map_one, rank_code
@@ -48,6 +51,58 @@ router = APIRouter(
 def _matchup_filters(hero_id: int, rank: str, *, camp_type: str | int) -> list[dict[str, Any]]:
     """Counter (camp_type 0) and teammate (camp_type "1") statistics."""
     return [eq("main_heroid", hero_id), eq("camp_type", camp_type), eq("big_rank", rank_code(rank))]
+
+
+def _first_record(response: object) -> dict[str, Any]:
+    """The ``data`` of an upstream record list's first item, or an empty dict."""
+    payload = response.get("data") if isinstance(response, dict) else None
+    records = payload.get("records") if isinstance(payload, dict) else None
+    first = records[0] if isinstance(records, list) and records else None
+    item = first.get("data") if isinstance(first, dict) else None
+    return item if isinstance(item, dict) else {}
+
+
+def _op_build_payload(
+    build: dict[str, Any],
+    equipment: dict[int, str],
+    talents: dict[int, dict[str, Any]],
+) -> dict[str, Any]:
+    """One scored build, with the IDs upstream returns resolved to names."""
+    emblem = (build.get("emblem") or {}).get("data") or {}
+    emblem_attribute = emblem.get("emblemattr") or {}
+    attributes = [
+        line.strip()
+        for line in str(emblem_attribute.get("emblemattr") or "").splitlines()
+        if line.strip()
+    ]
+    spell = ((build.get("battleskill") or {}).get("data") or {}).get("__data") or {}
+    equip_ids = [equip for equip in build.get("equipid") or [] if isinstance(equip, int)]
+    rune_ids = [rune for rune in build.get("new_rune_skill") or [] if isinstance(rune, int)]
+    score = build.get("score") or {}
+    return {
+        "rank": build.get("rank"),
+        "is_best": build.get("is_best", False),
+        "op_score": score.get("op_score"),
+        "tier": score.get("tier"),
+        "confidence": score.get("confidence"),
+        "confidence_label": score.get("confidence_label"),
+        "win_rate": score.get("win_rate"),
+        "pick_rate": score.get("pick_rate"),
+        "components": {"win": score.get("win_component"), "popularity": score.get("popularity_component")},
+        "equip_ids": equip_ids,
+        "equip_names": [equipment.get(equip, str(equip)) for equip in equip_ids],
+        "emblem": {
+            "id": emblem.get("emblemid"),
+            "name": emblem.get("emblemname"),
+            "attributes": attributes,
+        },
+        "talents": [talents[rune] for rune in rune_ids if rune in talents],
+        "battle_spell": {
+            "id": spell.get("skillid"),
+            "name": spell.get("skillname"),
+            "description": spell.get("skilldesc"),
+        },
+    }
 
 
 @router.get(
@@ -1944,6 +1999,167 @@ def heroes_builds(
         sorts=[],
     )
     return fetch_academy_post(ACADEMY_BUILDS, payload, lang)
+
+
+@router.get(
+    path="/heroes/{hero_identifier}/op-score",
+    name="api.academy.heroes_op_score",
+    response_model=AcademyCollectionResponse,
+    summary="Hero OP score",
+    description=(
+        "Rank a hero's builds for one lane and rank with a heuristic **OP score**, so the best build "
+        "is the first record instead of something the caller works out from win and pick rates.\n\n"
+        "The score blends how far a build's win rate clears 50% with how often it is picked, "
+        "weighted 70/30 toward the win rate, and reports how far the pick rate can be trusted:\n\n"
+        "- **win_component**: `(win_rate - 0.50) / 0.10`, clamped to 0..1. 50% scores 0, 60% scores 1.\n"
+        "- **popularity_component**: `pick_rate / 0.10`, clamped to 0..1. A 10% pick rate scores 1.\n"
+        "- **op_score**: `100 * (0.70 * win_component + 0.30 * popularity_component)`.\n"
+        "- **confidence**: `pick_rate / 0.03`, clamped. `low` under 1/3, `medium` under 2/3, else `high`. "
+        "Thin samples can post a high win rate; check this before trusting the top build.\n"
+        "- **tier**: S (80+), A (65+), B (50+), C (35+), D below that.\n\n"
+        "The hero itself gets a wider **meta_score** that adds the ban rate, because a hero the lobby bans "
+        "is respected even near a 50% win rate:\n"
+        "`100 * (0.60 * win + 0.25 * pick + 0.15 * ban)` with 45% win, 5% pick and 30% ban as the ceilings.\n\n"
+        "Path parameters:\n"
+        "- **hero_identifier**: Hero identifier as numeric hero ID or hero name. Accepts values like `30`, `Yi Sun-shin`, or `yisunshin`.\n\n"
+        "Query parameters:\n"
+        "- **lane**: Lane. Allowed values: `exp`, `mid`, `roam`, `jungle`, `gold`. From `/api/academy/heroes/{hero_identifier}/lane`.\n"
+        "- **rank**: Rank filter. Allowed values: `all`, `epic`, `legend`, `mythic`, `honor`, `glory`.\n"
+        "- **size**: Number of builds to score (minimum: 1).\n"
+        "- **index**: Page index for pagination (starting from 1).\n"
+        "- **lang**: Language code for localized content (default: `en`).\n\n"
+        "The score is an editorial heuristic, not a prediction: the win and pick rates come from the "
+        "same upstream source as `/api/academy/heroes/{hero_identifier}/builds`, and the equipment, "
+        "talent and spell names are resolved from the academy catalogs (cached for an hour).\n\n"
+        "This endpoint is useful for:\n"
+        "- Showing players the build to copy without reading a table of rates.\n"
+        "- Comparing builds within a hero and lane.\n"
+        "- Checking whether a hero is worth picking in the current patch."
+    ),
+    responses={
+        200: {
+            "description": "Successful Response",
+            "content": {
+                "application/json": {
+                    "example": {
+                        "code": 0,
+                        "message": "OK",
+                        "data": {
+                            "records": [
+                                {
+                                    "heroid": 55,
+                                    "hero_name": "Angela",
+                                    "lane": "roam",
+                                    "rank": "all",
+                                    "hero_meta": {
+                                        "win_rate": 0.499,
+                                        "pick_rate": 0.0176,
+                                        "ban_rate": 0.1342,
+                                        "meta_score": 44.9,
+                                        "tier": "C",
+                                    },
+                                    "best_op_score": 77.0,
+                                    "builds": [
+                                        {
+                                            "rank": 1,
+                                            "is_best": True,
+                                            "op_score": 77.0,
+                                            "tier": "A",
+                                            "confidence": 1.0,
+                                            "confidence_label": "high",
+                                            "win_rate": 0.5671,
+                                            "pick_rate": 0.1647,
+                                            "components": {"win": 0.671, "popularity": 1.0},
+                                            "equip_ids": [3112, 3105, 2106],
+                                            "equip_names": ["Flask of the Oasis", "Glowing Wand", "Enchanted Talisman"],
+                                            "emblem": {
+                                                "id": 20008,
+                                                "name": "Support",
+                                                "attributes": [
+                                                    "+12% Healing Effect",
+                                                    "+10% Cooldown Reduction",
+                                                    "+6% Movement Speed",
+                                                ],
+                                            },
+                                            "talents": [
+                                                {
+                                                    "id": 611,
+                                                    "name": "Inspire",
+                                                    "description": "Gain 5% extra Cooldown Reduction.",
+                                                    "tier": 1,
+                                                }
+                                            ],
+                                            "battle_spell": {"id": 20100, "name": "Flicker", "description": "Blink a fixed distance."},
+                                        }
+                                    ],
+                                }
+                            ],
+                            "total": 1,
+                        },
+                    }
+                }
+            }
+        }
+    },
+)
+def heroes_op_score(
+    hero_identifier: HeroIdentifier,
+    lane: Annotated[
+        HeroLaneEnum,
+        Query(
+            title="Lane",
+            description="Filter heroes by lane (`/api/academy/heroes/{hero_identifier}/lane`).",
+        )
+    ],
+    rank: Rank = RankEnum.ALL,
+    size: PageSize = 20,
+    index: PageIndex = 1,
+    lang: Lang = LanguageEnum.ENGLISH
+) -> object:
+    hero_id = require_hero_id(hero_identifier, lang)
+    lane_value = map_one(lane, LANE_IDS, "lane")
+    builds_response = fetch_academy_post(
+        ACADEMY_BUILDS,
+        build_query(
+            size,
+            index,
+            filters=[eq("heroid", hero_id), eq("real_road", lane_value), eq("big_rank", rank_code(rank))],
+            sorts=[],
+        ),
+        lang,
+    )
+    stats_response = fetch_academy_post(
+        ACADEMY_HERO_STATS,
+        build_query(1, 1, filters=hero_stats_filters(hero_id, rank, match_type=1), sorts=[]),
+        lang,
+    )
+    builds_record = _first_record(builds_response)
+    stats = _first_record(stats_response)
+    builds = builds_record.get("build") or []
+    equipment = get_equipment_names(lang)
+    talents = get_talent_index(lang)
+    scored = [
+        _op_build_payload(build, equipment, talents)
+        for build in rank_builds([b for b in builds if isinstance(b, dict)])
+    ]
+    hero_name = (
+        (((stats.get("main_hero") or {}).get("data") or {}).get("hero") or {}).get("data", {}).get("name")
+        or builds_record.get("hero_name")
+    )
+    record = {
+        "heroid": hero_id,
+        "hero_name": hero_name,
+        "lane": lane.value,
+        "rank": rank.value,
+        "hero_meta": score_hero(
+            stats.get("main_hero_win_rate"),
+            stats.get("main_hero_appearance_rate"),
+            stats.get("main_hero_ban_rate"),
+        ),
+        "best_op_score": scored[0]["op_score"] if scored else None,
+        "builds": scored,
+    }
+    return {"code": 0, "message": "OK", "data": {"records": [record], "total": 1}}
 
 
 @router.get(

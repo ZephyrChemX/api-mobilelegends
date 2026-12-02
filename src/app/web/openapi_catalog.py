@@ -23,7 +23,7 @@ GROUP_META: dict[str, dict[str, str]] = {
     },
     "academy": {
         "title": "Academy",
-        "description": "Items, emblems, spells, ranks, recommended builds and community guides.",
+        "description": "Items, emblems, spells, ranks, recommended builds, OP scores and community guides.",
         "example": "/api/academy/heroes/miya/builds?lane=gold",
     },
     "addon": {
