@@ -20,6 +20,19 @@ SECTIONS: tuple[tuple[str, str], ...] = (
 
 PATCH_NOTES: list[dict[str, Any]] = [
     {
+        "version": "1.9.0",
+        "date": "2026-12-02",
+        "summary": "A new endpoint ranks a hero's builds for you, so the best one comes first.",
+        "new": [
+            "The new OP score endpoint ranks every build for a hero, lane and rank, and shows its items, emblem, talents and battle spell by name.",
+            "Each build gets a score out of 100 with a letter tier, plus a confidence label that warns when a build's win rate rests on very few games.",
+            "The same answer gives the hero a meta score that also counts how often the hero is banned.",
+        ],
+        "improved": [
+            "The Academy docs now mention OP scores.",
+        ],
+    },
+    {
         "version": "1.8.6",
         "date": "2026-11-29",
         "summary": "Long pages keep their contents in view while you scroll.",
